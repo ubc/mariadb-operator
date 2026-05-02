@@ -1,11 +1,8 @@
 package compression
 
 import (
-	"bytes"
 	"context"
-	"errors"
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
 
@@ -15,18 +12,15 @@ import (
 )
 
 type BackupCompressor interface {
-	Compress(fileName string) error
+	// Compress compresses fileName in place and returns the final, post-compression file name
+	// (e.g. "backup.<ts>.sql" -> "backup.<ts>.sql.gz"). For NopBackupCompressor the input name
+	// is returned unchanged. The operation is idempotent: if the post-compression file already
+	// exists from a previous run, no work is performed and the existing name is returned.
+	Compress(fileName string) (string, error)
 	Decompress(fileName string) (string, error)
 }
 
 type GetBackupUncompressedFilenameFn func(compressedFilename string) (string, error)
-
-// Leading bytes of each compressed format. Backup inputs (xbstream "XBSTCK01", SQL dumps) never start with these.
-var (
-	gzipMagic  = []byte{0x1f, 0x8b}             // RFC 1952 §2.3.1 (ID1, ID2)
-	bzip2Magic = []byte("BZh")                  // no RFC; see github.com/dsnet/compress/blob/master/doc/bzip2-format.pdf
-	zstdMagic  = []byte{0x28, 0xb5, 0x2f, 0xfd} // RFC 8878 §3.1.1 (0xFD2FB528, little-endian)
-)
 
 func NewBackupCompressor(calg mariadbv1alpha1.CompressAlgorithm, threads int, basePath string,
 	getUncompressedFilename GetBackupUncompressedFilenameFn, logger logr.Logger) (BackupCompressor, error) {
@@ -54,8 +48,8 @@ func NewNopBackupCompressor(basePath string, getUncompressedFilename GetBackupUn
 	}
 }
 
-func (c *NopBackupCompressor) Compress(fileName string) error {
-	return nil
+func (c *NopBackupCompressor) Compress(fileName string) (string, error) {
+	return fileName, nil
 }
 
 func (c *NopBackupCompressor) Decompress(fileName string) (string, error) {
@@ -79,8 +73,8 @@ func NewGzipBackupCompressor(basePath string, getUncompressedFilename GetBackupU
 	}
 }
 
-func (c *GzipBackupCompressor) Compress(fileName string) error {
-	return compressFile(c.basePath, fileName, gzipMagic, c.logger, c.compressor)
+func (c *GzipBackupCompressor) Compress(fileName string) (string, error) {
+	return compressFile(c.basePath, fileName, "gz", c.logger, c.compressor)
 }
 
 func (c *GzipBackupCompressor) Decompress(fileName string) (string, error) {
@@ -104,8 +98,8 @@ func NewBzip2BackupCompressor(basePath string, getUncompressedFilename GetBackup
 	}
 }
 
-func (c *Bzip2BackupCompressor) Compress(fileName string) error {
-	return compressFile(c.basePath, fileName, bzip2Magic, c.logger, c.compressor)
+func (c *Bzip2BackupCompressor) Compress(fileName string) (string, error) {
+	return compressFile(c.basePath, fileName, "bz2", c.logger, c.compressor)
 }
 
 func (c *Bzip2BackupCompressor) Decompress(fileName string) (string, error) {
@@ -129,38 +123,49 @@ func NewZstdBackupCompressor(threads int, basePath string, getUncompressedFilena
 	}
 }
 
-func (c *ZstdBackupCompressor) Compress(fileName string) error {
-	return compressFile(c.basePath, fileName, zstdMagic, c.logger, c.compressor)
+func (c *ZstdBackupCompressor) Compress(fileName string) (string, error) {
+	return compressFile(c.basePath, fileName, "zst", c.logger, c.compressor)
 }
 
 func (c *ZstdBackupCompressor) Decompress(fileName string) (string, error) {
 	return decompressFile(c.basePath, fileName, c.logger, c.getUncompressedFilename, c.compressor)
 }
 
-// compressFile compresses in place. It is idempotent: the backup container may be restarted after compressing
-// but before a successful push, and re-compressing would produce an unrestorable multi-layer archive.
-func compressFile(path, fileName string, magic []byte, logger logr.Logger, compressor Compressor) error {
-	filePath := getFilePath(path, fileName)
-	compressed, err := hasPrefix(filePath, magic)
-	if err != nil {
-		return err
-	}
-	if compressed {
-		logger.Info("file already compressed, skipping compression", "file", filePath)
-		return nil
-	}
-	compressedFilePath := filePath + ".tmp"
-	logger.Info("compressing file", "file", filePath)
+// compressFile compresses path/fileName into path/fileName.<ext> and removes the plain source on success.
+//
+// Idempotency: if the compressed output already exists (e.g. a previous container attempt completed
+// the compress step but crashed before push), the function returns the existing output name without
+// re-compressing. This prevents nested compression layers when the operator-backup container is
+// restarted by the kubelet under RestartPolicy: OnFailure.
+func compressFile(path, fileName, ext string, logger logr.Logger, compressor Compressor) (string, error) {
+	plainFilePath := getFilePath(path, fileName)
+	compressedFileName := fileName + "." + ext
+	compressedFilePath := plainFilePath + "." + ext
 
-	// compressedFilePath must be closed before renaming. See: https://github.com/mariadb-operator/mariadb-operator/issues/1007
+	if _, err := os.Stat(compressedFilePath); err == nil {
+		logger.Info("compressed file already exists, skipping compression", "file", compressedFilePath)
+		// A prior attempt produced the compressed output but may have crashed before removing the
+		// plain source. Drop it now so the next List/retention pass does not see a duplicate.
+		if err := os.Remove(plainFilePath); err != nil && !os.IsNotExist(err) {
+			return "", fmt.Errorf("error removing stale plain backup %s: %w", plainFilePath, err)
+		}
+		return compressedFileName, nil
+	} else if !os.IsNotExist(err) {
+		return "", fmt.Errorf("error stat-ing compressed backup %s: %w", compressedFilePath, err)
+	}
+
+	tmpFilePath := compressedFilePath + ".tmp"
+	logger.Info("compressing file", "src", plainFilePath, "dst", compressedFilePath)
+
+	// tmpFilePath must be closed before renaming. See: https://github.com/mariadb-operator/mariadb-operator/issues/1007
 	if err := func() error {
-		plainFile, err := os.Open(filePath)
+		plainFile, err := os.Open(plainFilePath)
 		if err != nil {
 			return err
 		}
 		defer plainFile.Close()
 
-		compressedFile, err := os.Create(compressedFilePath)
+		compressedFile, err := os.Create(tmpFilePath)
 		if err != nil {
 			return err
 		}
@@ -172,36 +177,21 @@ func compressFile(path, fileName string, magic []byte, logger logr.Logger, compr
 		var errBundle *multierror.Error
 		errBundle = multierror.Append(errBundle, err)
 
-		if err := os.Remove(compressedFilePath); err != nil && !os.IsNotExist(err) {
-			errBundle = multierror.Append(errBundle, err)
+		if rmErr := os.Remove(tmpFilePath); rmErr != nil && !os.IsNotExist(rmErr) {
+			errBundle = multierror.Append(errBundle, rmErr)
 		}
-		return errBundle
+		return "", errBundle
 	}
 
-	if err := os.Remove(filePath); err != nil {
-		return err
+	// Rename tmp -> final BEFORE removing the plain source so there is never a window where neither
+	// file exists. If we crash between Rename and Remove, the idempotency check above handles it.
+	if err := os.Rename(tmpFilePath, compressedFilePath); err != nil {
+		return "", err
 	}
-	if err := os.Rename(compressedFilePath, filePath); err != nil {
-		return err
+	if err := os.Remove(plainFilePath); err != nil {
+		return "", err
 	}
-	return nil
-}
-
-func hasPrefix(filePath string, prefix []byte) (bool, error) {
-	f, err := os.Open(filePath)
-	if err != nil {
-		return false, err
-	}
-	defer f.Close()
-
-	buf := make([]byte, len(prefix))
-	if _, err := io.ReadFull(f, buf); err != nil {
-		if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
-			return false, nil
-		}
-		return false, err
-	}
-	return bytes.Equal(buf, prefix), nil
+	return compressedFileName, nil
 }
 
 func decompressFile(path, fileName string, logger logr.Logger, getUncompressedFilename GetBackupUncompressedFilenameFn,
